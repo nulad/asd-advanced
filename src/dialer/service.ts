@@ -26,6 +26,7 @@ export interface TimerScheduler {
 
 interface SessionStatusRow {
   status: SessionStatus;
+  winner_call_id: string | null;
 }
 
 interface ActiveCallCountRow {
@@ -87,7 +88,54 @@ export class DialerService {
         return undefined;
       }
 
+      if (call.status !== "RINGING") {
+        return undefined;
+      }
+
       const endedAt = this.simulation.now().toISOString();
+
+      if (outcome === "CONNECTED") {
+        const winnerClaim = await tx.run(
+          `UPDATE dialer_sessions
+           SET winner_call_id = ?, status = 'STOPPED', connected = connected + 1
+           WHERE id = ? AND status = 'RUNNING' AND winner_call_id IS NULL`,
+          [callId, call.session_id]
+        );
+
+        if (winnerClaim.changes === 0) {
+          return undefined;
+        }
+
+        const connectedResult = await tx.run(
+          `UPDATE calls
+           SET status = 'CONNECTED', ended_at = ?
+           WHERE id = ? AND status = 'RINGING'`,
+          [endedAt, callId]
+        );
+
+        if (connectedResult.changes === 0) {
+          throw new Error(`Winning call ${callId} was not ringing`);
+        }
+
+        const canceledResult = await tx.run(
+          `UPDATE calls
+           SET status = 'CANCELED_BY_DIALER', ended_at = ?
+           WHERE session_id = ? AND id <> ? AND status = 'RINGING'`,
+          [endedAt, call.session_id, callId]
+        );
+
+        if (canceledResult.changes > 0) {
+          await tx.run(
+            `UPDATE dialer_sessions
+             SET canceled = canceled + ?
+             WHERE id = ?`,
+            [canceledResult.changes, call.session_id]
+          );
+        }
+
+        return undefined;
+      }
+
       const result = await tx.run(
         `UPDATE calls
          SET status = ?, ended_at = ?
@@ -131,7 +179,7 @@ export class DialerService {
       }
 
       const session = await tx.get<SessionStatusRow>(
-        `SELECT status
+        `SELECT status, winner_call_id
          FROM dialer_sessions
          WHERE id = ?`,
         [sessionId]
@@ -152,13 +200,13 @@ export class DialerService {
   private async pumpSession(sessionId: string): Promise<Call[]> {
     return this.db.transaction(async (tx) => {
       const session = await tx.get<SessionStatusRow>(
-        `SELECT status
+        `SELECT status, winner_call_id
          FROM dialer_sessions
          WHERE id = ?`,
         [sessionId]
       );
 
-      if (!session || session.status !== "RUNNING") {
+      if (!session || session.status !== "RUNNING" || session.winner_call_id !== null) {
         return [];
       }
 

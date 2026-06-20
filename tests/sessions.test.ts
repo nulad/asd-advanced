@@ -315,6 +315,145 @@ describe("sessions API", () => {
     }
   });
 
+  it("records the first connected call as winner, cancels the other active call, and does not refill", async () => {
+    const db = await createSeededInMemoryDatabase();
+    const scheduler = createManualScheduler();
+    const nextOutcome = queuedOutcomes(["CONNECTED", "CONNECTED"]);
+    const app = createApp(db, {
+      dialer: {
+        simulation: {
+          nextRingDelayMs: () => 3000,
+          nextOutcome
+        },
+        scheduler
+      }
+    });
+
+    try {
+      const created = await requestApp(app, {
+        method: "POST",
+        url: "/sessions",
+        body: {
+          agentId: "agent-005",
+          leadIds: ["lead-001", "lead-002", "lead-003"]
+        }
+      });
+
+      const started = await requestApp(app, {
+        method: "POST",
+        url: `/sessions/${created.body.id}/start`
+      });
+      const winningCallId = started.body.calls[0].id;
+
+      expect(activeCalls(started.body)).toHaveLength(2);
+      expect(scheduler.scheduled).toHaveLength(2);
+
+      await scheduler.runNext();
+      const afterWinner = await requestApp(app, {
+        method: "GET",
+        url: `/sessions/${created.body.id}`
+      });
+
+      expect(afterWinner.body).toMatchObject({
+        status: "STOPPED",
+        winnerCallId: winningCallId,
+        attempted: 2,
+        connected: 1,
+        failed: 0,
+        canceled: 1
+      });
+      expect(activeCalls(afterWinner.body)).toEqual([]);
+      expect(afterWinner.body.calls.map((call: { leadId: string; status: string }) => ({
+        leadId: call.leadId,
+        status: call.status
+      }))).toEqual([
+        { leadId: "lead-001", status: "CONNECTED" },
+        { leadId: "lead-002", status: "CANCELED_BY_DIALER" }
+      ]);
+      expect(afterWinner.body.calls).toEqual([
+        expect.objectContaining({ leadId: "lead-001", endedAt: expect.any(String) }),
+        expect.objectContaining({ leadId: "lead-002", endedAt: expect.any(String) })
+      ]);
+      expect(afterWinner.body.queue).toEqual([
+        { leadId: "lead-001", position: 0, dequeuedAt: expect.any(String) },
+        { leadId: "lead-002", position: 1, dequeuedAt: expect.any(String) },
+        { leadId: "lead-003", position: 2, dequeuedAt: null }
+      ]);
+      expect(scheduler.scheduled).toHaveLength(1);
+
+      await scheduler.runNext();
+      const afterCanceledTimer = await requestApp(app, {
+        method: "GET",
+        url: `/sessions/${created.body.id}`
+      });
+
+      expect(afterCanceledTimer.body).toMatchObject({
+        status: "STOPPED",
+        winnerCallId: winningCallId,
+        attempted: 2,
+        connected: 1,
+        failed: 0,
+        canceled: 1
+      });
+      expect(afterCanceledTimer.body.calls).toHaveLength(2);
+    } finally {
+      await db.close();
+    }
+  });
+
+  it("preserves no-winner sessions when every call fails", async () => {
+    const db = await createSeededInMemoryDatabase();
+    const scheduler = createManualScheduler();
+    const nextOutcome = queuedOutcomes(["BUSY", "NO_ANSWER"]);
+    const app = createApp(db, {
+      dialer: {
+        simulation: {
+          nextRingDelayMs: () => 3000,
+          nextOutcome
+        },
+        scheduler
+      }
+    });
+
+    try {
+      const created = await requestApp(app, {
+        method: "POST",
+        url: "/sessions",
+        body: {
+          agentId: "agent-006",
+          leadIds: ["lead-001", "lead-002"]
+        }
+      });
+
+      await requestApp(app, {
+        method: "POST",
+        url: `/sessions/${created.body.id}/start`
+      });
+      await scheduler.runNext();
+      await scheduler.runNext();
+
+      const drained = await requestApp(app, {
+        method: "GET",
+        url: `/sessions/${created.body.id}`
+      });
+
+      expect(drained.body).toMatchObject({
+        status: "STOPPED",
+        winnerCallId: null,
+        attempted: 2,
+        connected: 0,
+        failed: 2,
+        canceled: 0
+      });
+      expect(drained.body.calls.map((call: { status: string }) => call.status)).toEqual([
+        "BUSY",
+        "NO_ANSWER"
+      ]);
+    } finally {
+      await db.close();
+    }
+  });
+
   it("treats starting an already running session as idempotent", async () => {
     const db = await createSeededInMemoryDatabase();
     const scheduler = createManualScheduler();
@@ -333,7 +472,7 @@ describe("sessions API", () => {
         method: "POST",
         url: "/sessions",
         body: {
-          agentId: "agent-005",
+          agentId: "agent-007",
           leadIds: ["lead-002"]
         }
       });
@@ -377,7 +516,7 @@ describe("sessions API", () => {
         method: "POST",
         url: "/sessions",
         body: {
-          agentId: "agent-006",
+          agentId: "agent-008",
           leadIds: ["lead-003"]
         }
       });
