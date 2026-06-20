@@ -50,6 +50,27 @@ real CRM is used — both are explicitly mocked, with real integration
 
 ---
 
+## TDD Workflow
+
+Each implementation phase follows red-green-refactor:
+
+1. Write the smallest failing test that captures the next required
+   behavior.
+2. Implement only enough production code to make that test pass.
+3. Refactor while keeping the test suite green.
+4. Add a short manual/demo check only after the automated behavior is
+   covered.
+
+**Backend tests:** use fast unit/integration tests against isolated
+in-memory SQLite databases. Timer-driven behavior should use fake timers
+or injectable clock/randomness so tests are deterministic.
+
+**Frontend tests:** use component tests for rendering, selection, polling
+state, winner highlighting, and CRM sync indicators. Keep manual browser
+checks for the final live experience rather than as the primary proof.
+
+---
+
 ## Schema
 
 ```sql
@@ -143,13 +164,16 @@ the same class of bug we avoided with `crm_synced` living directly on
 **Goal:** `better-sqlite3` wired up, full schema created on startup in
 `:memory:` mode. No seed data, no queries yet.
 
+- Write a failing schema test that opens a fresh in-memory DB and asserts
+  the required tables, foreign keys, `UNIQUE` constraints, and `CHECK`
+  clauses exist
 - Initialize SQLite in-memory connection
 - Run schema creation (all 7 tables above) on startup
-- Sanity check: confirm tables exist (e.g. `sqlite_master` query or a small
-  startup log)
+- Keep a tiny startup sanity log/check if useful, but treat the schema
+  test as the source of truth
 
-**Review checkpoint:** Inspect the schema file directly; confirm
-constraints, foreign keys, and `CHECK` clauses match the design above.
+**Review checkpoint:** Schema test is green; inspect the schema file
+directly for readability and confirm it matches the design above.
 
 ---
 
@@ -157,12 +181,14 @@ constraints, foreign keys, and `CHECK` clauses match the design above.
 
 **Goal:** Pure data-access functions, no dialer logic yet.
 
+- Write failing data-access tests for seeded lead count/shape,
+  `getLeadById(id)`, and `getAllLeads()`
 - Seed 4–8 fake SME clinic leads into `leads`
 - `getLeadById(id)`, `getAllLeads()` — read-only functions
 - No writes beyond seeding, no session/call logic
 
-**Review checkpoint:** Small, pure functions — easy to verify correctness
-by inspection and a couple of manual calls.
+**Review checkpoint:** Data-access tests are green; optionally verify one
+manual call or log output for developer ergonomics.
 
 ---
 
@@ -171,6 +197,9 @@ by inspection and a couple of manual calls.
 **Goal:** Prove a session and its ordered queue can be correctly persisted,
 with no calls or timers involved yet.
 
+- Write failing API/integration tests for `POST /sessions` and
+  `GET /sessions/:id`, including ordered queue persistence and no call rows
+  being created
 - `POST /sessions` — given a list of `leadIds`, creates a
   `dialer_sessions` row and corresponding `session_queue_leads` rows with
   correct `position` values; session `status` starts `RUNNING`
@@ -179,9 +208,9 @@ with no calls or timers involved yet.
 - **No timers. No calls created.** This phase only proves persistence and
   ordering are correct.
 
-**Review checkpoint:** Create a session via curl/Postman with a known list
-of lead IDs; confirm queue rows have the correct `position` order and
-nothing else has happened.
+**Review checkpoint:** Session API tests are green; then create one
+session via curl/Postman with a known list of lead IDs to confirm the
+response is easy to inspect.
 
 ---
 
@@ -190,15 +219,18 @@ nothing else has happened.
 **Goal:** Prove the timer-driven call lifecycle works correctly in
 isolation, before concurrency is introduced.
 
+- Write failing lifecycle tests with deterministic fake timers/randomness:
+  one queued lead becomes one `RINGING` call, then resolves to the expected
+  terminal status after the simulated delay
 - Logic to pull **one** lead off the queue, create **one** `RINGING` call
 - After a randomized delay (~2–6s), resolve it to a terminal status via
   the weighted-random distribution
 - Deliberately ignore the 2-line concurrency and winner logic for now —
   only one call exists at a time in this phase
 
-**Review checkpoint:** Start a session, poll `GET /sessions/:id`
-repeatedly, watch exactly one call transition `RINGING` → terminal after a
-few seconds. Confirms the timer mechanism itself before complicating it.
+**Review checkpoint:** Lifecycle tests are green; then start a session and
+poll `GET /sessions/:id` repeatedly to watch exactly one call transition
+`RINGING` -> terminal after a few seconds.
 
 ---
 
@@ -207,6 +239,9 @@ few seconds. Confirms the timer mechanism itself before complicating it.
 **Goal:** Extend Phase 4 so up to 2 calls run concurrently, with automatic
 slot refill from the queue.
 
+- Write failing deterministic tests for max-two active calls, slot refill
+  after any terminal outcome, queue order preservation, and session
+  completion once queue and active calls are empty
 - Up to **2** active (`RINGING`) calls at once per session
 - When any call goes terminal (any outcome), immediately pull the next
   queued lead (if any) into the freed slot
@@ -215,9 +250,8 @@ slot refill from the queue.
 - **Still no winner logic** — if both calls happen to connect, nothing
   special happens yet (that's Phase 6)
 
-**Review checkpoint:** Watch two lines fill, drain, and refill correctly
-across a full session; confirm queue order is respected and the session
-correctly stops once exhausted.
+**Review checkpoint:** Concurrency/refill tests are green; then watch one
+full session to confirm two lines fill, drain, refill, and stop as expected.
 
 ---
 
@@ -226,6 +260,10 @@ correctly stops once exhausted.
 **Goal:** Implement the race-condition logic — the trickiest correctness
 piece in the whole system.
 
+- Write failing race-condition tests for first `CONNECTED` winning,
+  forced cancellation of the other active ringing call, deterministic
+  simultaneous-resolution tiebreak, no-winner sessions, and metrics
+  counters across all outcome types
 - First call to resolve `CONNECTED` (while the other line is still
   `RINGING`) sets `dialer_sessions.winner_call_id`, and immediately
   force-resolves the other active call to `CANCELED_BY_DIALER`
@@ -234,10 +272,9 @@ piece in the whole system.
 - Metrics counters (`attempted`, `connected`, `failed`, `canceled`)
   updated correctly across all outcome types
 
-**Review checkpoint:** Run several sessions and watch for: (a) winner +
-forced cancellation triggering correctly, (b) the case where no call ever
-connects (queue just drains normally, no winner), (c) metrics tallying
-correctly in both cases.
+**Review checkpoint:** Winner/metrics tests are green; then run several
+sessions and watch for winner cancellation, no-winner drain, and correct
+metrics in the live response.
 
 ---
 
@@ -246,6 +283,10 @@ correctly in both cases.
 **Goal:** Implement the CRM sync side-effect with double-enforced
 idempotency.
 
+- Write failing CRM tests for contact upsert/backfill, app activity write,
+  mock CRM activity write, `crm_synced` flipping to `1`, repeated sync
+  attempts producing no duplicates, and `UNIQUE(call_id)` rejecting
+  duplicates as the hard safety net
 - `GET /mock-crm/contacts`, `GET /mock-crm/activities`
 - On every terminal call: if `lead.crm_external_id` is null, upsert the
   contact into `mock_crm_contacts` (and backfill `crm_external_id` onto
@@ -257,10 +298,9 @@ idempotency.
   safety net
 - `GET /leads/:id/crm-activities` — app's own view
 
-**Review checkpoint:** Run a full session via curl/Postman, then inspect
-both `/mock-crm/contacts` and `/mock-crm/activities`. Confirm exactly one
-activity per terminal call, with no duplicates even under repeated
-triggers.
+**Review checkpoint:** CRM/idempotency tests are green; then run a full
+session via curl/Postman and inspect both `/mock-crm/contacts` and
+`/mock-crm/activities`.
 
 ---
 
@@ -268,13 +308,16 @@ triggers.
 
 **Goal:** Setup screen — select leads, create and start a session.
 
+- Write failing component tests for lead loading, checkbox selection,
+  disabled/enabled create/start states, successful `POST /sessions`, and
+  navigation to Screen 2
 - Fetch + display seeded leads list (4–8 leads) with checkboxes
 - "Create Dialer Session" button → `POST /sessions` with selected lead IDs
 - "Start" button → triggers session start
 - Navigate to Screen 2 once started
 
-**Review checkpoint:** UI-only review — straightforward to eyeball
-against the spec's Screen 1 requirements.
+**Review checkpoint:** Screen 1 component tests are green; then do a quick
+browser check against the spec's Screen 1 requirements.
 
 ---
 
@@ -282,6 +325,9 @@ against the spec's Screen 1 requirements.
 
 **Goal:** The live, polling-driven session view.
 
+- Write failing component tests for polling state updates, two active call
+  cards, winner highlighting, metrics rendering, and per-call CRM sync
+  status
 - Poll `GET /sessions/:id` every 1–2 seconds
 - Two call cards (one per active line): lead name, phone, status
 - Highlight the winner call when `winner_call_id` is set
@@ -289,9 +335,9 @@ against the spec's Screen 1 requirements.
 - Per-call/lead CRM sync status, read directly from `crm_synced` on the
   polled call data
 
-**Review checkpoint:** Full live demo experience — start a session, watch
-it play out in real time, confirm all required UI elements update
-correctly via polling.
+**Review checkpoint:** Screen 2 component tests are green; then run the
+full live demo experience, start a session, and confirm all required UI
+elements update correctly via polling.
 
 ---
 
@@ -299,6 +345,9 @@ correctly via polling.
 
 **Goal:** Submission-ready deliverable.
 
+- Add/keep a build or smoke test that fails if the frontend cannot build,
+  backend cannot serve the static bundle, or the health/session endpoints
+  are unavailable after startup
 - Build the React app; serve the static build from the Node backend
   (single origin)
 - `fly.toml`: `auto_stop_machines = "off"`, `min_machines_running = 1`
