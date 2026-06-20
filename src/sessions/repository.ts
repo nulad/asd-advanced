@@ -2,7 +2,16 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseConnection } from "../db/types.js";
 import { getLeadById } from "../leads/repository.js";
 
-export type SessionStatus = "RUNNING" | "STOPPED";
+export type SessionStatus = "CREATED" | "RUNNING" | "STOPPED";
+export type CallStatus =
+  | "RINGING"
+  | "CONNECTED"
+  | "NO_ANSWER"
+  | "BUSY"
+  | "VOICEMAIL"
+  | "CANCELED_BY_DIALER";
+
+export type TerminalCallStatus = Exclude<CallStatus, "RINGING">;
 
 export interface Session {
   id: string;
@@ -14,7 +23,18 @@ export interface Session {
   failed: number;
   canceled: number;
   queue: SessionQueueLead[];
-  calls: never[];
+  calls: Call[];
+}
+
+export interface Call {
+  id: string;
+  leadId: string;
+  sessionId: string;
+  status: CallStatus;
+  startedAt: string;
+  endedAt: string | null;
+  providerCallId: string;
+  crmSynced: boolean;
 }
 
 export interface SessionQueueLead {
@@ -40,6 +60,17 @@ interface SessionQueueLeadRow {
   dequeued_at: string | null;
 }
 
+interface CallRow {
+  id: string;
+  lead_id: string;
+  session_id: string;
+  status: CallStatus;
+  started_at: string;
+  ended_at: string | null;
+  provider_call_id: string;
+  crm_synced: 0 | 1;
+}
+
 export interface CreateSessionInput {
   agentId: string;
   leadIds: string[];
@@ -53,27 +84,21 @@ export async function createSession(
 
   const sessionId = randomUUID();
 
-  await db.exec("BEGIN");
-  try {
-    await db.run(
+  await db.transaction(async (tx) => {
+    await tx.run(
       `INSERT INTO dialer_sessions (id, agent_id, status)
-       VALUES (?, ?, 'RUNNING')`,
+       VALUES (?, ?, 'CREATED')`,
       [sessionId, input.agentId]
     );
 
     for (const [position, leadId] of input.leadIds.entries()) {
-      await db.run(
+      await tx.run(
         `INSERT INTO session_queue_leads (session_id, lead_id, position)
          VALUES (?, ?, ?)`,
         [sessionId, leadId, position]
       );
     }
-
-    await db.exec("COMMIT");
-  } catch (error) {
-    await db.exec("ROLLBACK");
-    throw error;
-  }
+  });
 
   const session = await getSessionById(db, sessionId);
   if (!session) {
@@ -106,6 +131,14 @@ export async function getSessionById(
     [sessionId]
   );
 
+  const callRows = await db.all<CallRow>(
+    `SELECT id, lead_id, session_id, status, started_at, ended_at, provider_call_id, crm_synced
+     FROM calls
+     WHERE session_id = ?
+     ORDER BY started_at, id`,
+    [sessionId]
+  );
+
   return {
     id: row.id,
     agentId: row.agent_id,
@@ -120,7 +153,20 @@ export async function getSessionById(
       position: queueRow.position,
       dequeuedAt: queueRow.dequeued_at
     })),
-    calls: []
+    calls: callRows.map(mapCallRow)
+  };
+}
+
+function mapCallRow(row: CallRow): Call {
+  return {
+    id: row.id,
+    leadId: row.lead_id,
+    sessionId: row.session_id,
+    status: row.status,
+    startedAt: row.started_at,
+    endedAt: row.ended_at,
+    providerCallId: row.provider_call_id,
+    crmSynced: row.crm_synced === 1
   };
 }
 

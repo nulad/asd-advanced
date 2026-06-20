@@ -113,7 +113,7 @@ describe("database schema", () => {
       ]);
 
       await expect(tableSql(db, "dialer_sessions")).resolves.toContain(
-        "CHECK(status IN ('RUNNING','STOPPED'))"
+        "CHECK(status IN ('CREATED','RUNNING','STOPPED'))"
       );
       await expect(tableSql(db, "calls")).resolves.toContain(
         "CHECK(status IN ('RINGING','CONNECTED','NO_ANSWER','BUSY','VOICEMAIL','CANCELED_BY_DIALER'))"

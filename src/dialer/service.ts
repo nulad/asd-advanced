@@ -1,0 +1,303 @@
+import { randomUUID } from "node:crypto";
+import type { DatabaseConnection } from "../db/types.js";
+import {
+  type Call,
+  type CallStatus,
+  getSessionById,
+  type Session,
+  type SessionStatus,
+  type TerminalCallStatus
+} from "../sessions/repository.js";
+
+export interface CallSimulation {
+  nextRingDelayMs(): number;
+  nextOutcome(): TerminalCallStatus;
+  now(): Date;
+}
+
+export interface DialerServiceOptions {
+  simulation?: Partial<CallSimulation>;
+  scheduler?: TimerScheduler;
+}
+
+export interface TimerScheduler {
+  setTimeout(callback: () => void | Promise<void>, delayMs: number): void;
+}
+
+interface SessionStatusRow {
+  status: SessionStatus;
+}
+
+interface ActiveCallCountRow {
+  active_count: number;
+}
+
+interface NextQueuedLeadRow {
+  lead_id: string;
+}
+
+interface CallSessionRow {
+  session_id: string;
+  status: CallStatus;
+}
+
+export class DialerService {
+  private readonly simulation: CallSimulation;
+  private readonly scheduler: TimerScheduler;
+
+  constructor(
+    private readonly db: DatabaseConnection,
+    options: DialerServiceOptions = {}
+  ) {
+    this.simulation = {
+      nextRingDelayMs: options.simulation?.nextRingDelayMs ?? defaultRingDelayMs,
+      nextOutcome: options.simulation?.nextOutcome ?? defaultOutcome,
+      now: options.simulation?.now ?? (() => new Date())
+    };
+    this.scheduler = options.scheduler ?? realTimerScheduler;
+  }
+
+  async startSession(sessionId: string): Promise<Session> {
+    await this.transitionSessionToRunning(sessionId);
+    const createdCalls = await this.pumpSession(sessionId);
+    this.scheduleCalls(createdCalls);
+
+    const session = await getSessionById(this.db, sessionId);
+    if (!session) {
+      throw new SessionNotFoundError(sessionId);
+    }
+
+    return session;
+  }
+
+  async resolveCall(callId: string, outcome: TerminalCallStatus): Promise<void> {
+    const sessionId = await this.db.transaction(async (tx) => {
+      const call = await tx.get<CallSessionRow>(
+        `SELECT session_id, status
+         FROM calls
+         WHERE id = ?`,
+        [callId]
+      );
+
+      if (!call) {
+        return undefined;
+      }
+
+      const endedAt = this.simulation.now().toISOString();
+      const result = await tx.run(
+        `UPDATE calls
+         SET status = ?, ended_at = ?
+         WHERE id = ? AND status = 'RINGING'`,
+        [outcome, endedAt, callId]
+      );
+
+      if (result.changes === 0) {
+        return undefined;
+      }
+
+      await tx.run(
+        `UPDATE dialer_sessions
+         SET ${metricColumnFor(outcome)} = ${metricColumnFor(outcome)} + 1
+         WHERE id = ?`,
+        [call.session_id]
+      );
+
+      return call.session_id;
+    });
+
+    if (!sessionId) {
+      return;
+    }
+
+    const createdCalls = await this.pumpSession(sessionId);
+    this.scheduleCalls(createdCalls);
+  }
+
+  private async transitionSessionToRunning(sessionId: string): Promise<void> {
+    await this.db.transaction(async (tx) => {
+      const result = await tx.run(
+        `UPDATE dialer_sessions
+         SET status = 'RUNNING'
+         WHERE id = ? AND status = 'CREATED'`,
+        [sessionId]
+      );
+
+      if (result.changes === 1) {
+        return;
+      }
+
+      const session = await tx.get<SessionStatusRow>(
+        `SELECT status
+         FROM dialer_sessions
+         WHERE id = ?`,
+        [sessionId]
+      );
+
+      if (!session) {
+        throw new SessionNotFoundError(sessionId);
+      }
+
+      if (session.status === "STOPPED") {
+        throw new SessionAlreadyStoppedError(sessionId);
+      }
+    });
+  }
+
+  private async pumpSession(sessionId: string): Promise<Call[]> {
+    return this.db.transaction(async (tx) => {
+      const session = await tx.get<SessionStatusRow>(
+        `SELECT status
+         FROM dialer_sessions
+         WHERE id = ?`,
+        [sessionId]
+      );
+
+      if (!session || session.status !== "RUNNING") {
+        return [];
+      }
+
+      const activeCount = await countActiveCalls(tx, sessionId);
+      if (activeCount > 0) {
+        return [];
+      }
+
+      const nextQueuedLead = await tx.get<NextQueuedLeadRow>(
+        `SELECT lead_id
+         FROM session_queue_leads
+         WHERE session_id = ? AND dequeued_at IS NULL
+         ORDER BY position
+         LIMIT 1`,
+        [sessionId]
+      );
+
+      if (!nextQueuedLead) {
+        await tx.run(
+          `UPDATE dialer_sessions
+           SET status = 'STOPPED'
+           WHERE id = ? AND status = 'RUNNING'`,
+          [sessionId]
+        );
+        return [];
+      }
+
+      const now = this.simulation.now().toISOString();
+      const queueClaim = await tx.run(
+        `UPDATE session_queue_leads
+         SET dequeued_at = ?
+         WHERE session_id = ? AND lead_id = ? AND dequeued_at IS NULL`,
+        [now, sessionId, nextQueuedLead.lead_id]
+      );
+
+      if (queueClaim.changes === 0) {
+        return [];
+      }
+
+      const call: Call = {
+        id: randomUUID(),
+        leadId: nextQueuedLead.lead_id,
+        sessionId,
+        status: "RINGING",
+        startedAt: now,
+        endedAt: null,
+        providerCallId: `mock-call-${randomUUID()}`,
+        crmSynced: false
+      };
+
+      await tx.run(
+        `INSERT INTO calls (id, lead_id, session_id, status, started_at, provider_call_id)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        [call.id, call.leadId, call.sessionId, call.status, call.startedAt, call.providerCallId]
+      );
+
+      await tx.run(
+        `UPDATE dialer_sessions
+         SET attempted = attempted + 1
+         WHERE id = ?`,
+        [sessionId]
+      );
+
+      return [call];
+    });
+  }
+
+  private scheduleCalls(calls: Call[]): void {
+    for (const call of calls) {
+      const delayMs = this.simulation.nextRingDelayMs();
+      this.scheduler.setTimeout(() => {
+        const outcome = this.simulation.nextOutcome();
+        return this.resolveCall(call.id, outcome).catch((error: unknown) => {
+          console.error(error);
+        });
+      }, delayMs);
+    }
+  }
+}
+
+export class SessionNotFoundError extends Error {
+  constructor(readonly sessionId: string) {
+    super(`Session not found: ${sessionId}`);
+  }
+}
+
+export class SessionAlreadyStoppedError extends Error {
+  constructor(readonly sessionId: string) {
+    super(`Session is already stopped: ${sessionId}`);
+  }
+}
+
+async function countActiveCalls(db: DatabaseConnection, sessionId: string): Promise<number> {
+  const row = await db.get<ActiveCallCountRow>(
+    `SELECT COUNT(*) AS active_count
+     FROM calls
+     WHERE session_id = ? AND status = 'RINGING'`,
+    [sessionId]
+  );
+
+  return row?.active_count ?? 0;
+}
+
+function metricColumnFor(outcome: TerminalCallStatus): "connected" | "failed" | "canceled" {
+  if (outcome === "CONNECTED") {
+    return "connected";
+  }
+
+  if (outcome === "CANCELED_BY_DIALER") {
+    return "canceled";
+  }
+
+  return "failed";
+}
+
+function defaultRingDelayMs(): number {
+  return randomInt(2000, 6000);
+}
+
+function defaultOutcome(): TerminalCallStatus {
+  const roll = Math.random();
+
+  if (roll < 0.3) {
+    return "CONNECTED";
+  }
+
+  if (roll < 0.65) {
+    return "NO_ANSWER";
+  }
+
+  if (roll < 0.85) {
+    return "VOICEMAIL";
+  }
+
+  return "BUSY";
+}
+
+function randomInt(minInclusive: number, maxInclusive: number): number {
+  return Math.floor(Math.random() * (maxInclusive - minInclusive + 1)) + minInclusive;
+}
+
+const realTimerScheduler: TimerScheduler = {
+  setTimeout(callback, delayMs) {
+    setTimeout(() => {
+      void callback();
+    }, delayMs);
+  }
+};

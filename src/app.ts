@@ -1,9 +1,20 @@
 import express, { type NextFunction, type Request, type Response } from "express";
+import {
+  DialerService,
+  type DialerServiceOptions,
+  SessionAlreadyStoppedError,
+  SessionNotFoundError
+} from "./dialer/service.js";
 import type { DatabaseConnection } from "./db/types.js";
 import { createSession, getSessionById, UnknownLeadError } from "./sessions/repository.js";
 
-export function createApp(db: DatabaseConnection) {
+export interface AppOptions {
+  dialer?: DialerServiceOptions;
+}
+
+export function createApp(db: DatabaseConnection, options: AppOptions = {}) {
   const app = express();
+  const dialer = new DialerService(db, options.dialer);
 
   app.use(express.json());
 
@@ -13,12 +24,14 @@ export function createApp(db: DatabaseConnection) {
     response.status(201).json(session);
   }));
 
+  app.post("/sessions/:id/start", asyncHandler(async (request, response) => {
+    const sessionId = parseSessionId(request.params.id);
+    const session = await dialer.startSession(sessionId);
+    response.json(session);
+  }));
+
   app.get("/sessions/:id", asyncHandler(async (request, response) => {
-    const sessionId = request.params.id;
-    if (typeof sessionId !== "string") {
-      response.status(400).json({ error: "Session id is required" });
-      return;
-    }
+    const sessionId = parseSessionId(request.params.id);
 
     const session = await getSessionById(db, sessionId);
 
@@ -41,6 +54,16 @@ export function createApp(db: DatabaseConnection) {
       return;
     }
 
+    if (error instanceof SessionNotFoundError) {
+      response.status(404).json({ error: "Session not found" });
+      return;
+    }
+
+    if (error instanceof SessionAlreadyStoppedError) {
+      response.status(409).json({ error: error.message, sessionId: error.sessionId });
+      return;
+    }
+
     console.error(error);
     response.status(500).json({ error: "Internal server error" });
   });
@@ -54,6 +77,14 @@ function asyncHandler(
   return (request: Request, response: Response, next: NextFunction) => {
     void handler(request, response, next).catch(next);
   };
+}
+
+function parseSessionId(value: unknown): string {
+  if (typeof value !== "string" || value.trim() === "") {
+    throw new BadRequestError("Session id is required");
+  }
+
+  return value;
 }
 
 function parseCreateSessionBody(body: unknown): { agentId: string; leadIds: string[] } {

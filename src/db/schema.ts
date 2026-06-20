@@ -14,7 +14,7 @@ CREATE TABLE IF NOT EXISTS dialer_sessions (
   id TEXT PRIMARY KEY,
   agent_id TEXT NOT NULL,
   winner_call_id TEXT,
-  status TEXT NOT NULL CHECK(status IN ('RUNNING','STOPPED')),
+  status TEXT NOT NULL CHECK(status IN ('CREATED','RUNNING','STOPPED')),
   attempted INTEGER NOT NULL DEFAULT 0,
   connected INTEGER NOT NULL DEFAULT 0,
   failed INTEGER NOT NULL DEFAULT 0,
