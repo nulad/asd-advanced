@@ -28,10 +28,15 @@ real CRM is used — both are explicitly mocked, with real integration
 - **Winner tiebreak rule:** if both active calls resolve to `CONNECTED` at
   the same simulated tick, the first one processed by the event loop wins,
   deterministic by insertion order. No undefined behavior.
-- **Simulation is backend-driven**, not poll-driven: the session advances
-  via real server-side timers regardless of whether the frontend is
-  polling. Polling only *observes* state; it never *drives* it. This
-  avoids calls getting "stuck" if the UI stops polling mid-session.
+- **Session creation and execution are separate.** `POST /sessions`
+  creates the persisted queue only; `POST /sessions/:id/start` transitions
+  the session from `CREATED` to `RUNNING` and starts dialing. This keeps
+  setup/audit state inspectable before any side effects occur.
+- **Simulation is backend-driven**, not poll-driven: after a session is
+  started, it advances via real server-side timers regardless of whether
+  the frontend is polling. Polling only *observes* state; it never *drives*
+  it. This avoids calls getting "stuck" if the UI stops polling
+  mid-session.
 - **Idempotency is enforced twice:** an app-level check (`calls.crm_synced`
   flag, read before attempting a CRM write) as the fast path, plus a
   DB-level `UNIQUE` constraint on `call_id` in both `crm_activities` and
@@ -94,7 +99,7 @@ CREATE TABLE dialer_sessions (
   id TEXT PRIMARY KEY,
   agent_id TEXT NOT NULL,
   winner_call_id TEXT,
-  status TEXT NOT NULL CHECK(status IN ('RUNNING','STOPPED')),
+  status TEXT NOT NULL CHECK(status IN ('CREATED','RUNNING','STOPPED')),
   attempted INTEGER NOT NULL DEFAULT 0,
   connected INTEGER NOT NULL DEFAULT 0,
   failed INTEGER NOT NULL DEFAULT 0,
@@ -166,6 +171,23 @@ the same class of bug we avoided with `crm_synced` living directly on
 
 ---
 
+## Session Endpoint Contract
+
+- `POST /sessions` — body includes `leadIds` in the requested dial order.
+  Creates a `CREATED` session and its ordered queue. It must not create
+  calls, start timers, or write CRM activity.
+- `POST /sessions/:id/start` — starts a previously created session.
+  For a `CREATED` session, atomically transition to `RUNNING`, start the
+  backend-driven dialing lifecycle, and return the updated session state.
+  Repeating start on an already `RUNNING` session is idempotent and returns
+  the current state without creating duplicate calls/timers. Starting a
+  `STOPPED` session returns a validation error such as HTTP `409 Conflict`.
+- `GET /sessions/:id` — returns session status, queue state, calls,
+  winner, and metrics. It observes the server-side state machine but does
+  not advance it.
+
+---
+
 ## Phase 1 — DB Layer + Schema
 
 **Goal:** `better-sqlite3` wired up behind a DB abstraction, full schema
@@ -183,7 +205,8 @@ created on startup in `:memory:` mode. No seed data, no queries yet.
   test as the source of truth
 
 **Review checkpoint:** Schema test is green; inspect the schema file
-directly for readability and confirm it matches the design above.
+directly for readability and confirm it matches the design above,
+including the `CREATED` session status.
 
 ---
 
@@ -212,7 +235,7 @@ with no calls or timers involved yet.
   being created
 - `POST /sessions` — given a list of `leadIds`, creates a
   `dialer_sessions` row and corresponding `session_queue_leads` rows with
-  correct `position` values; session `status` starts `RUNNING`
+  correct `position` values; session `status` starts `CREATED`
 - `GET /sessions/:id` — returns session + queue state (all leads still
   `dequeued_at: null` at this point)
 - **No timers. No calls created.** This phase only proves persistence and
@@ -229,10 +252,18 @@ response is easy to inspect.
 **Goal:** Prove the timer-driven call lifecycle works correctly in
 isolation, before concurrency is introduced.
 
+- Write failing API/integration tests for `POST /sessions/:id/start`:
+  starting a `CREATED` session transitions it to `RUNNING`, starts the
+  lifecycle, and returns the updated session state
+- Starting an already `RUNNING` session is idempotent and must not create
+  duplicate calls or timers; starting a `STOPPED` session returns a
+  validation error such as HTTP `409 Conflict`
 - Write failing lifecycle tests with deterministic fake timers/randomness:
-  one queued lead becomes one `RINGING` call, then resolves to the expected
-  terminal status after the simulated delay
+  after `POST /sessions/:id/start`, one queued lead becomes one `RINGING`
+  call, then resolves to the expected terminal status after the simulated
+  delay
 - Logic to pull **one** lead off the queue, create **one** `RINGING` call
+  only when the session is started
 - After a randomized delay (~2–6s), resolve it to a terminal status via
   the weighted-random distribution
 - Deliberately ignore the 2-line concurrency and winner logic for now —
@@ -240,7 +271,8 @@ isolation, before concurrency is introduced.
 
 **Review checkpoint:** Lifecycle tests are green; then start a session and
 poll `GET /sessions/:id` repeatedly to watch exactly one call transition
-`RINGING` -> terminal after a few seconds.
+`RINGING` -> terminal after a few seconds. Also verify that creating a
+session without starting it creates no calls.
 
 ---
 
@@ -319,11 +351,12 @@ session via curl/Postman and inspect both `/mock-crm/contacts` and
 **Goal:** Setup screen — select leads, create and start a session.
 
 - Write failing component tests for lead loading, checkbox selection,
-  disabled/enabled create/start states, successful `POST /sessions`, and
-  navigation to Screen 2
+  disabled/enabled create/start states, successful `POST /sessions`,
+  successful `POST /sessions/:id/start`, and navigation to Screen 2
 - Fetch + display seeded leads list (4–8 leads) with checkboxes
-- "Create Dialer Session" button → `POST /sessions` with selected lead IDs
-- "Start" button → triggers session start
+- "Create Dialer Session" button → `POST /sessions` with selected lead IDs;
+  response has `status: "CREATED"` and no calls
+- "Start" button → `POST /sessions/:id/start`
 - Navigate to Screen 2 once started
 
 **Review checkpoint:** Screen 1 component tests are green; then do a quick
