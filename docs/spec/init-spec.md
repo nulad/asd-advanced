@@ -42,6 +42,13 @@ real CRM is used — both are explicitly mocked, with real integration
 - **Storage:** SQLite in `:memory:` mode via `better-sqlite3` — real SQL,
   wiped on process restart. Fully normalized schema (see below); no
   JSON-in-TEXT columns.
+- **DB abstraction:** application code must depend on a small data-access
+  abstraction/repository boundary, not directly on `better-sqlite3`.
+  Even though the current implementation uses an in-memory DB with a
+  synchronous driver, do not let synchronous DB assumptions leak into
+  services, routes, or tests. Treat DB operations as awaitable so the
+  storage layer can later be swapped for an async driver or remote
+  database without rewriting business logic.
 - **Deployment:** single Fly.io app. Node backend serves the built React
   static files (same origin, simpler CORS, one deploy target).
   `auto_stop_machines = "off"` and `min_machines_running = 1` in
@@ -161,14 +168,17 @@ the same class of bug we avoided with `crm_synced` living directly on
 
 ## Phase 1 — DB Layer + Schema
 
-**Goal:** `better-sqlite3` wired up, full schema created on startup in
-`:memory:` mode. No seed data, no queries yet.
+**Goal:** `better-sqlite3` wired up behind a DB abstraction, full schema
+created on startup in `:memory:` mode. No seed data, no queries yet.
 
 - Write a failing schema test that opens a fresh in-memory DB and asserts
   the required tables, foreign keys, `UNIQUE` constraints, and `CHECK`
   clauses exist
 - Initialize SQLite in-memory connection
 - Run schema creation (all 7 tables above) on startup
+- Expose database access through async repository/data-access functions,
+  even when their implementation delegates to synchronous `better-sqlite3`
+  calls internally
 - Keep a tiny startup sanity log/check if useful, but treat the schema
   test as the source of truth
 
