@@ -41,6 +41,8 @@ interface CallSessionRow {
   status: CallStatus;
 }
 
+const maxActiveCalls = 2;
+
 export class DialerService {
   private readonly simulation: CallSimulation;
   private readonly scheduler: TimerScheduler;
@@ -58,9 +60,11 @@ export class DialerService {
   }
 
   async startSession(sessionId: string): Promise<Session> {
-    await this.transitionSessionToRunning(sessionId);
-    const createdCalls = await this.pumpSession(sessionId);
-    this.scheduleCalls(createdCalls);
+    const started = await this.transitionSessionToRunning(sessionId);
+    if (started) {
+      const createdCalls = await this.pumpSession(sessionId);
+      this.scheduleCalls(createdCalls);
+    }
 
     const session = await getSessionById(this.db, sessionId);
     if (!session) {
@@ -113,8 +117,8 @@ export class DialerService {
     this.scheduleCalls(createdCalls);
   }
 
-  private async transitionSessionToRunning(sessionId: string): Promise<void> {
-    await this.db.transaction(async (tx) => {
+  private async transitionSessionToRunning(sessionId: string): Promise<boolean> {
+    return this.db.transaction(async (tx) => {
       const result = await tx.run(
         `UPDATE dialer_sessions
          SET status = 'RUNNING'
@@ -123,7 +127,7 @@ export class DialerService {
       );
 
       if (result.changes === 1) {
-        return;
+        return true;
       }
 
       const session = await tx.get<SessionStatusRow>(
@@ -140,6 +144,8 @@ export class DialerService {
       if (session.status === "STOPPED") {
         throw new SessionAlreadyStoppedError(sessionId);
       }
+
+      return false;
     });
   }
 
@@ -157,66 +163,80 @@ export class DialerService {
       }
 
       const activeCount = await countActiveCalls(tx, sessionId);
-      if (activeCount > 0) {
+      const availableSlots = maxActiveCalls - activeCount;
+      if (availableSlots <= 0) {
         return [];
       }
 
-      const nextQueuedLead = await tx.get<NextQueuedLeadRow>(
+      const queuedLeads = await tx.all<NextQueuedLeadRow>(
         `SELECT lead_id
          FROM session_queue_leads
          WHERE session_id = ? AND dequeued_at IS NULL
          ORDER BY position
-         LIMIT 1`,
-        [sessionId]
+         LIMIT ?`,
+        [sessionId, availableSlots]
       );
 
-      if (!nextQueuedLead) {
+      if (queuedLeads.length === 0) {
+        if (activeCount === 0) {
+          await tx.run(
+            `UPDATE dialer_sessions
+             SET status = 'STOPPED'
+             WHERE id = ? AND status = 'RUNNING'`,
+            [sessionId]
+          );
+        }
+        return [];
+      }
+
+      const calls: Call[] = [];
+
+      for (const queuedLead of queuedLeads) {
+        const activeCountBeforeClaim = await countActiveCalls(tx, sessionId);
+        if (activeCountBeforeClaim >= maxActiveCalls) {
+          break;
+        }
+
+        const now = this.simulation.now().toISOString();
+        const queueClaim = await tx.run(
+          `UPDATE session_queue_leads
+           SET dequeued_at = ?
+           WHERE session_id = ? AND lead_id = ? AND dequeued_at IS NULL`,
+          [now, sessionId, queuedLead.lead_id]
+        );
+
+        if (queueClaim.changes === 0) {
+          continue;
+        }
+
+        const call: Call = {
+          id: randomUUID(),
+          leadId: queuedLead.lead_id,
+          sessionId,
+          status: "RINGING",
+          startedAt: now,
+          endedAt: null,
+          providerCallId: `mock-call-${randomUUID()}`,
+          crmSynced: false
+        };
+
+        await tx.run(
+          `INSERT INTO calls (id, lead_id, session_id, status, started_at, provider_call_id)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+          [call.id, call.leadId, call.sessionId, call.status, call.startedAt, call.providerCallId]
+        );
+
         await tx.run(
           `UPDATE dialer_sessions
-           SET status = 'STOPPED'
-           WHERE id = ? AND status = 'RUNNING'`,
+           SET attempted = attempted + 1
+           WHERE id = ?`,
           [sessionId]
         );
-        return [];
+
+        calls.push(call);
       }
 
-      const now = this.simulation.now().toISOString();
-      const queueClaim = await tx.run(
-        `UPDATE session_queue_leads
-         SET dequeued_at = ?
-         WHERE session_id = ? AND lead_id = ? AND dequeued_at IS NULL`,
-        [now, sessionId, nextQueuedLead.lead_id]
-      );
-
-      if (queueClaim.changes === 0) {
-        return [];
-      }
-
-      const call: Call = {
-        id: randomUUID(),
-        leadId: nextQueuedLead.lead_id,
-        sessionId,
-        status: "RINGING",
-        startedAt: now,
-        endedAt: null,
-        providerCallId: `mock-call-${randomUUID()}`,
-        crmSynced: false
-      };
-
-      await tx.run(
-        `INSERT INTO calls (id, lead_id, session_id, status, started_at, provider_call_id)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-        [call.id, call.leadId, call.sessionId, call.status, call.startedAt, call.providerCallId]
-      );
-
-      await tx.run(
-        `UPDATE dialer_sessions
-         SET attempted = attempted + 1
-         WHERE id = ?`,
-        [sessionId]
-      );
-
-      return [call];
+      return calls;
     });
   }
 

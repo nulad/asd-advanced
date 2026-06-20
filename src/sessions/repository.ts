@@ -132,10 +132,20 @@ export async function getSessionById(
   );
 
   const callRows = await db.all<CallRow>(
-    `SELECT id, lead_id, session_id, status, started_at, ended_at, provider_call_id, crm_synced
+    `SELECT calls.id,
+            calls.lead_id,
+            calls.session_id,
+            calls.status,
+            calls.started_at,
+            calls.ended_at,
+            calls.provider_call_id,
+            calls.crm_synced
      FROM calls
-     WHERE session_id = ?
-     ORDER BY started_at, id`,
+     JOIN session_queue_leads
+       ON session_queue_leads.session_id = calls.session_id
+      AND session_queue_leads.lead_id = calls.lead_id
+     WHERE calls.session_id = ?
+     ORDER BY session_queue_leads.position`,
     [sessionId]
   );
 

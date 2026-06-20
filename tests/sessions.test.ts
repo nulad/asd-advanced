@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import { createApp } from "../src/app.js";
 import { createSeededInMemoryDatabase } from "../src/db/sqlite.js";
 import type { TimerScheduler } from "../src/dialer/service.js";
+import type { TerminalCallStatus } from "../src/sessions/repository.js";
 
 describe("sessions API", () => {
   it("creates a created session with an ordered queue and no calls", async () => {
@@ -184,6 +185,136 @@ describe("sessions API", () => {
     }
   });
 
+  it("runs two active calls, refills freed slots, preserves queue order, and stops on drain", async () => {
+    const db = await createSeededInMemoryDatabase();
+    const scheduler = createManualScheduler();
+    const nextOutcome = queuedOutcomes(["BUSY", "NO_ANSWER", "VOICEMAIL", "CONNECTED"]);
+    const app = createApp(db, {
+      dialer: {
+        simulation: {
+          nextRingDelayMs: () => 3000,
+          nextOutcome
+        },
+        scheduler
+      }
+    });
+
+    try {
+      const created = await requestApp(app, {
+        method: "POST",
+        url: "/sessions",
+        body: {
+          agentId: "agent-004",
+          leadIds: ["lead-001", "lead-002", "lead-003", "lead-004"]
+        }
+      });
+
+      const started = await requestApp(app, {
+        method: "POST",
+        url: `/sessions/${created.body.id}/start`
+      });
+
+      expect(started.status).toBe(200);
+      expect(started.body.status).toBe("RUNNING");
+      expect(started.body.attempted).toBe(2);
+      expect(activeCalls(started.body)).toHaveLength(2);
+      expect(started.body.calls.map((call: { leadId: string }) => call.leadId)).toEqual([
+        "lead-001",
+        "lead-002"
+      ]);
+      expect(scheduler.scheduled).toHaveLength(2);
+
+      await scheduler.runNext();
+      const firstRefill = await requestApp(app, {
+        method: "GET",
+        url: `/sessions/${created.body.id}`
+      });
+
+      expect(firstRefill.body).toMatchObject({
+        status: "RUNNING",
+        attempted: 3,
+        connected: 0,
+        failed: 1,
+        canceled: 0
+      });
+      expect(firstRefill.body.calls.map((call: { leadId: string }) => call.leadId)).toEqual([
+        "lead-001",
+        "lead-002",
+        "lead-003"
+      ]);
+      expect(firstRefill.body.calls[0]).toMatchObject({
+        leadId: "lead-001",
+        status: "BUSY",
+        endedAt: expect.any(String)
+      });
+      expect(activeCalls(firstRefill.body).map((call: { leadId: string }) => call.leadId)).toEqual([
+        "lead-002",
+        "lead-003"
+      ]);
+      expect(scheduler.scheduled).toHaveLength(2);
+
+      await scheduler.runNext();
+      const secondRefill = await requestApp(app, {
+        method: "GET",
+        url: `/sessions/${created.body.id}`
+      });
+
+      expect(secondRefill.body).toMatchObject({
+        status: "RUNNING",
+        attempted: 4,
+        connected: 0,
+        failed: 2,
+        canceled: 0
+      });
+      expect(activeCalls(secondRefill.body).map((call: { leadId: string }) => call.leadId)).toEqual([
+        "lead-003",
+        "lead-004"
+      ]);
+      expect(scheduler.scheduled).toHaveLength(2);
+
+      await scheduler.runNext();
+      const oneRemaining = await requestApp(app, {
+        method: "GET",
+        url: `/sessions/${created.body.id}`
+      });
+
+      expect(oneRemaining.body.status).toBe("RUNNING");
+      expect(oneRemaining.body.attempted).toBe(4);
+      expect(oneRemaining.body.failed).toBe(3);
+      expect(activeCalls(oneRemaining.body).map((call: { leadId: string }) => call.leadId)).toEqual([
+        "lead-004"
+      ]);
+      expect(scheduler.scheduled).toHaveLength(1);
+
+      await scheduler.runNext();
+      const drained = await requestApp(app, {
+        method: "GET",
+        url: `/sessions/${created.body.id}`
+      });
+
+      expect(drained.body).toMatchObject({
+        status: "STOPPED",
+        attempted: 4,
+        connected: 1,
+        failed: 3,
+        canceled: 0
+      });
+      expect(activeCalls(drained.body)).toEqual([]);
+      expect(drained.body.calls.map((call: { leadId: string; status: string }) => ({
+        leadId: call.leadId,
+        status: call.status
+      }))).toEqual([
+        { leadId: "lead-001", status: "BUSY" },
+        { leadId: "lead-002", status: "NO_ANSWER" },
+        { leadId: "lead-003", status: "VOICEMAIL" },
+        { leadId: "lead-004", status: "CONNECTED" }
+      ]);
+      expect(scheduler.scheduled).toHaveLength(0);
+    } finally {
+      await db.close();
+    }
+  });
+
   it("treats starting an already running session as idempotent", async () => {
     const db = await createSeededInMemoryDatabase();
     const scheduler = createManualScheduler();
@@ -202,7 +333,7 @@ describe("sessions API", () => {
         method: "POST",
         url: "/sessions",
         body: {
-          agentId: "agent-004",
+          agentId: "agent-005",
           leadIds: ["lead-002"]
         }
       });
@@ -246,7 +377,7 @@ describe("sessions API", () => {
         method: "POST",
         url: "/sessions",
         body: {
-          agentId: "agent-005",
+          agentId: "agent-006",
           leadIds: ["lead-003"]
         }
       });
@@ -332,6 +463,28 @@ interface ScheduledTimer {
 interface ManualScheduler extends TimerScheduler {
   scheduled: ScheduledTimer[];
   runNext(): Promise<void>;
+}
+
+interface SessionResponse {
+  calls: Array<{
+    leadId: string;
+    status: string;
+  }>;
+}
+
+function activeCalls(session: SessionResponse) {
+  return session.calls.filter((call) => call.status === "RINGING");
+}
+
+function queuedOutcomes(outcomes: TerminalCallStatus[]): () => TerminalCallStatus {
+  return () => {
+    const outcome = outcomes.shift();
+    if (!outcome) {
+      throw new Error("No queued outcome left");
+    }
+
+    return outcome;
+  };
 }
 
 function createManualScheduler(): ManualScheduler {
