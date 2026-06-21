@@ -5,9 +5,12 @@
   "type": "module",
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
+    "build:frontend": "npm --prefix frontend run build",
+    "build:all": "npm run build:frontend && npm run build",
     "dev": "tsx src/index.ts",
     "start": "node dist/index.js",
     "test": "vitest run",
+    "test:frontend": "npm --prefix frontend test",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {

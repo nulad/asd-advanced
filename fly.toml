@@ -1,0 +1,38 @@
+# Single Fly.io app: the Node backend serves the API and the built React
+# bundle on one origin. State is in-memory SQLite, so the machine must stay up
+# continuously through the review window rather than scaling to zero.
+#
+# IMPORTANT — keep this app at EXACTLY ONE machine. The in-memory store is
+# per-process, so a second machine would hold a separate database and requests
+# load-balanced to it would not see sessions created on the first (intermittent
+# 404s). `min_machines_running`/`auto_stop_machines` below pin the autostop
+# floor, but they do NOT cap the machine count: `fly deploy` adds a second HA
+# machine by default. Always deploy with HA disabled:
+#
+#     fly deploy --ha=false
+#
+# If a stray machine appears, collapse back to one with: fly scale count 1 --yes
+app = "asd-advanced-dialer"
+primary_region = "sin"
+
+[build]
+
+[http_service]
+  internal_port = 3000
+  force_https = true
+  auto_stop_machines = "off"
+  min_machines_running = 1
+  processes = ["app"]
+
+  [[http_service.checks]]
+    interval = "15s"
+    timeout = "2s"
+    grace_period = "5s"
+    method = "GET"
+    path = "/health"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"
+  cpu_kind = "shared"
+  cpus = 1

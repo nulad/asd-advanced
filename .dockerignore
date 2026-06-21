@@ -1,0 +1,14 @@
+node_modules
+dist
+frontend/node_modules
+frontend/dist
+.git
+.gitignore
+**/*.test.ts
+**/*.test.tsx
+.env
+.env.*
+npm-debug.log*
+docs
+.agents
+.codex

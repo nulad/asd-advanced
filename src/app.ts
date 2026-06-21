@@ -1,3 +1,4 @@
+import { join } from "node:path";
 import express, { type NextFunction, type Request, type Response } from "express";
 import {
   DialerService,
@@ -16,6 +17,12 @@ import { createSession, getSessionById, UnknownLeadError } from "./sessions/repo
 
 export interface AppOptions {
   dialer?: DialerServiceOptions;
+  /**
+   * Absolute path to the built React bundle (`frontend/dist`). When set, the
+   * backend serves it on the same origin as the API, with an SPA fallback to
+   * `index.html` for unmatched GET navigations.
+   */
+  staticDir?: string;
 }
 
 export function createApp(db: DatabaseConnection, options: AppOptions = {}) {
@@ -23,6 +30,10 @@ export function createApp(db: DatabaseConnection, options: AppOptions = {}) {
   const dialer = new DialerService(db, options.dialer);
 
   app.use(express.json());
+
+  app.get("/health", (_request, response) => {
+    response.json({ status: "ok" });
+  });
 
   app.get("/leads", asyncHandler(async (_request, response) => {
     response.json(await getAllLeads(db));
@@ -65,6 +76,22 @@ export function createApp(db: DatabaseConnection, options: AppOptions = {}) {
     const leadId = parseRequiredParam(request.params.id, "Lead id is required");
     response.json(await getLeadCrmActivities(db, leadId));
   }));
+
+  if (options.staticDir) {
+    const staticDir = options.staticDir;
+    app.use(express.static(staticDir));
+
+    // SPA fallback: any unmatched GET (a client-side route, refresh, or deep
+    // link) returns the app shell. API routes are registered earlier, so they
+    // always win and keep returning JSON.
+    app.use((request: Request, response: Response, next: NextFunction) => {
+      if (request.method !== "GET") {
+        next();
+        return;
+      }
+      response.sendFile(join(staticDir, "index.html"));
+    });
+  }
 
   app.use((error: unknown, _request: Request, response: Response, _next: NextFunction) => {
     if (error instanceof BadRequestError) {
