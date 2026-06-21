@@ -179,7 +179,7 @@ export async function getMockCrmActivities(db: DatabaseConnection): Promise<Mock
   const rows = await db.all<MockCrmActivityRow>(
     `SELECT id, crm_external_id, call_id, disposition, notes, created_at
      FROM mock_crm_activities
-     ORDER BY created_at, id`
+     ORDER BY created_at, rowid`
   );
 
   return rows.map((row) => ({
@@ -200,7 +200,7 @@ export async function getLeadCrmActivities(
     `SELECT id, lead_id, crm_external_id, type, call_id, disposition, notes, created_at
      FROM crm_activities
      WHERE lead_id = ?
-     ORDER BY created_at, id`,
+     ORDER BY created_at, rowid`,
     [leadId]
   );
 

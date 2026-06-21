@@ -2,7 +2,11 @@ import inject from "light-my-request";
 import type { Express } from "express";
 import { describe, expect, it } from "vitest";
 import { createApp } from "../src/app.js";
-import { syncTerminalCallToCrm } from "../src/crm/repository.js";
+import {
+  getLeadCrmActivities,
+  getMockCrmActivities,
+  syncTerminalCallToCrm
+} from "../src/crm/repository.js";
 import { createSeededInMemoryDatabase } from "../src/db/sqlite.js";
 import type { TimerScheduler } from "../src/dialer/service.js";
 
@@ -166,6 +170,57 @@ describe("mock CRM sync", () => {
           status: "CANCELED_BY_DIALER",
           crmSynced: true
         })
+      ]);
+    } finally {
+      await db.close();
+    }
+  });
+
+  it("orders activities by insertion order when their timestamps tie", async () => {
+    // When the winner connects and force-cancels the other line, both CRM
+    // activities are written with the same created_at. The read order must be
+    // deterministic (insertion order), not a tiebreak on the random id.
+    const db = await createSeededInMemoryDatabase();
+
+    try {
+      const sameTime = "2026-01-01T00:00:00.000Z";
+      // Ids are chosen so their lexical order is the REVERSE of insertion order:
+      // an `ORDER BY created_at, id` would flip the rows, an insertion-order
+      // tiebreak keeps them as written.
+      await db.run(
+        `INSERT INTO crm_activities
+           (id, lead_id, crm_external_id, type, call_id, disposition, notes, created_at)
+         VALUES (?, ?, ?, 'CALL', ?, ?, NULL, ?)`,
+        ["zzz-winner", "lead-001", "crm-contact-001", "call-conn", "CONNECTED", sameTime]
+      );
+      await db.run(
+        `INSERT INTO crm_activities
+           (id, lead_id, crm_external_id, type, call_id, disposition, notes, created_at)
+         VALUES (?, ?, ?, 'CALL', ?, ?, NULL, ?)`,
+        ["aaa-canceled", "lead-001", "crm-contact-001", "call-cancel", "CANCELED_BY_DIALER", sameTime]
+      );
+
+      await db.run(
+        `INSERT INTO mock_crm_activities (id, crm_external_id, call_id, disposition, notes, created_at)
+         VALUES (?, ?, ?, ?, NULL, ?)`,
+        ["zzz-winner", "crm-contact-001", "call-conn", "CONNECTED", sameTime]
+      );
+      await db.run(
+        `INSERT INTO mock_crm_activities (id, crm_external_id, call_id, disposition, notes, created_at)
+         VALUES (?, ?, ?, ?, NULL, ?)`,
+        ["aaa-canceled", "crm-contact-001", "call-cancel", "CANCELED_BY_DIALER", sameTime]
+      );
+
+      const leadActivities = await getLeadCrmActivities(db, "lead-001");
+      expect(leadActivities.map((activity) => activity.disposition)).toEqual([
+        "CONNECTED",
+        "CANCELED_BY_DIALER"
+      ]);
+
+      const mockActivities = await getMockCrmActivities(db);
+      expect(mockActivities.map((activity) => activity.disposition)).toEqual([
+        "CONNECTED",
+        "CANCELED_BY_DIALER"
       ]);
     } finally {
       await db.close();
