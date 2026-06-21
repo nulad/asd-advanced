@@ -173,3 +173,184 @@ button:disabled {
   margin: 0.2rem 0 0;
   font-weight: 600;
 }
+
+/* ---- Screen 2: Live Dialer View ---- */
+
+.screen__title-row {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+}
+
+.back-link {
+  color: var(--accent);
+  text-decoration: none;
+  font-size: 0.85rem;
+}
+
+.back-link:hover {
+  text-decoration: underline;
+}
+
+.badge {
+  display: inline-block;
+  padding: 0.15rem 0.55rem;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  background: var(--panel-border);
+  color: var(--text);
+}
+
+.badge--status {
+  font-size: 0.78rem;
+}
+
+.status--RUNNING {
+  background: rgba(56, 189, 248, 0.18);
+  color: var(--accent);
+}
+
+.status--STOPPED {
+  background: rgba(148, 163, 184, 0.2);
+  color: var(--muted);
+}
+
+.status--CONNECTED {
+  background: rgba(74, 222, 128, 0.18);
+  color: #4ade80;
+}
+
+.status--CANCELED_BY_DIALER {
+  background: rgba(248, 113, 113, 0.18);
+  color: var(--danger);
+}
+
+.badge--ringing {
+  background: rgba(56, 189, 248, 0.18);
+  color: var(--accent);
+  animation: pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes pulse {
+  50% {
+    opacity: 0.5;
+  }
+}
+
+.badge--winner {
+  background: rgba(250, 204, 21, 0.2);
+  color: #facc15;
+}
+
+.badge--synced {
+  background: rgba(74, 222, 128, 0.18);
+  color: #4ade80;
+}
+
+.badge--pending {
+  background: rgba(148, 163, 184, 0.2);
+  color: var(--muted);
+}
+
+.lines {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.75rem;
+}
+
+.line {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  align-items: flex-start;
+  border: 1px solid var(--panel-border);
+  border-radius: 10px;
+  padding: 0.85rem;
+  min-height: 96px;
+}
+
+.line--idle {
+  opacity: 0.55;
+  justify-content: center;
+}
+
+.line__label {
+  color: var(--muted);
+  font-size: 0.72rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.line__name {
+  font-weight: 600;
+}
+
+.line__phone {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.metrics__grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 0.75rem;
+  margin: 0;
+}
+
+.metric {
+  background: var(--bg);
+  border: 1px solid var(--panel-border);
+  border-radius: 10px;
+  padding: 0.75rem;
+  text-align: center;
+}
+
+.metric dt {
+  color: var(--muted);
+  font-size: 0.72rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.metric dd {
+  margin: 0.3rem 0 0;
+  font-size: 1.5rem;
+  font-weight: 700;
+}
+
+.call-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.call {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  flex-wrap: wrap;
+  border: 1px solid var(--panel-border);
+  border-radius: 8px;
+  padding: 0.6rem 0.75rem;
+}
+
+.call--winner {
+  border-color: #facc15;
+  background: rgba(250, 204, 21, 0.08);
+}
+
+.call__name {
+  font-weight: 600;
+}
+
+.call__phone {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  margin-right: auto;
+}

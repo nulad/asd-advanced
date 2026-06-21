@@ -39,3 +39,7 @@ export function createSession(agentId: string, leadIds: string[]): Promise<Sessi
 export function startSession(sessionId: string): Promise<Session> {
   return request<Session>(`/sessions/${sessionId}/start`, { method: "POST" });
 }
+
+export function getSession(sessionId: string): Promise<Session> {
+  return request<Session>(`/sessions/${sessionId}`);
+}
