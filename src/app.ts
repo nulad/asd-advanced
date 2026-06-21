@@ -11,6 +11,7 @@ import {
   getMockCrmContacts
 } from "./crm/repository.js";
 import type { DatabaseConnection } from "./db/types.js";
+import { getAllLeads } from "./leads/repository.js";
 import { createSession, getSessionById, UnknownLeadError } from "./sessions/repository.js";
 
 export interface AppOptions {
@@ -22,6 +23,10 @@ export function createApp(db: DatabaseConnection, options: AppOptions = {}) {
   const dialer = new DialerService(db, options.dialer);
 
   app.use(express.json());
+
+  app.get("/leads", asyncHandler(async (_request, response) => {
+    response.json(await getAllLeads(db));
+  }));
 
   app.post("/sessions", asyncHandler(async (request, response) => {
     const parsed = parseCreateSessionBody(request.body);

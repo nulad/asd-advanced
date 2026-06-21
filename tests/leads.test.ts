@@ -1,4 +1,6 @@
+import inject from "light-my-request";
 import { describe, expect, it } from "vitest";
+import { createApp } from "../src/app.js";
 import { createSeededInMemoryDatabase } from "../src/db/sqlite.js";
 import { getAllLeads, getLeadById, seedClinicLeads } from "../src/leads/repository.js";
 
@@ -57,6 +59,22 @@ describe("lead data access", () => {
 
     try {
       await expect(getLeadById(db, "missing-lead")).resolves.toBeUndefined();
+    } finally {
+      await db.close();
+    }
+  });
+});
+
+describe("leads API", () => {
+  it("serves the seeded leads over GET /leads", async () => {
+    const db = await createSeededInMemoryDatabase();
+    const app = createApp(db);
+
+    try {
+      const response = await inject(app, { method: "GET", url: "/leads" });
+
+      expect(response.statusCode).toBe(200);
+      expect(JSON.parse(response.payload)).toEqual(seedClinicLeads);
     } finally {
       await db.close();
     }
