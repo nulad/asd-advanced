@@ -5,6 +5,11 @@ import {
   SessionAlreadyStoppedError,
   SessionNotFoundError
 } from "./dialer/service.js";
+import {
+  getLeadCrmActivities,
+  getMockCrmActivities,
+  getMockCrmContacts
+} from "./crm/repository.js";
 import type { DatabaseConnection } from "./db/types.js";
 import { createSession, getSessionById, UnknownLeadError } from "./sessions/repository.js";
 
@@ -41,6 +46,19 @@ export function createApp(db: DatabaseConnection, options: AppOptions = {}) {
     }
 
     response.json(session);
+  }));
+
+  app.get("/mock-crm/contacts", asyncHandler(async (_request, response) => {
+    response.json(await getMockCrmContacts(db));
+  }));
+
+  app.get("/mock-crm/activities", asyncHandler(async (_request, response) => {
+    response.json(await getMockCrmActivities(db));
+  }));
+
+  app.get("/leads/:id/crm-activities", asyncHandler(async (request, response) => {
+    const leadId = parseRequiredParam(request.params.id, "Lead id is required");
+    response.json(await getLeadCrmActivities(db, leadId));
   }));
 
   app.use((error: unknown, _request: Request, response: Response, _next: NextFunction) => {
@@ -80,8 +98,12 @@ function asyncHandler(
 }
 
 function parseSessionId(value: unknown): string {
+  return parseRequiredParam(value, "Session id is required");
+}
+
+function parseRequiredParam(value: unknown, message: string): string {
   if (typeof value !== "string" || value.trim() === "") {
-    throw new BadRequestError("Session id is required");
+    throw new BadRequestError(message);
   }
 
   return value;

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { syncTerminalCallToCrmInTransaction } from "../crm/repository.js";
 import type { DatabaseConnection } from "../db/types.js";
 import {
   type Call,
@@ -133,6 +134,18 @@ export class DialerService {
           );
         }
 
+        await syncTerminalCallToCrmInTransaction(tx, callId, endedAt);
+        const canceledCalls = await tx.all<{ id: string }>(
+          `SELECT id
+           FROM calls
+           WHERE session_id = ? AND status = 'CANCELED_BY_DIALER' AND crm_synced = 0`,
+          [call.session_id]
+        );
+
+        for (const canceledCall of canceledCalls) {
+          await syncTerminalCallToCrmInTransaction(tx, canceledCall.id, endedAt);
+        }
+
         return undefined;
       }
 
@@ -153,6 +166,8 @@ export class DialerService {
          WHERE id = ?`,
         [call.session_id]
       );
+
+      await syncTerminalCallToCrmInTransaction(tx, callId, endedAt);
 
       return call.session_id;
     });
